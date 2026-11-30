@@ -26,6 +26,10 @@ from ecoscope_earthranger_io_core.query import (
     PatrolTypesQuery,
     QueryEngine,
     SegmentSchemaQuery,
+    SubjectSubtypeSchemaQuery,
+    SubjectSubtypeSchemasQuery,
+    SubjectSubtypesQuery,
+    SubjectTypesQuery,
 )
 
 
@@ -355,6 +359,8 @@ class ERWarehouseClient(BaseModel):
     warehouse_events_endpoint: str = "/events"
     warehouse_event_types_endpoint: str = "/event_types"
     warehouse_patrol_types_endpoint: str = "/patrol_types"
+    warehouse_subject_types_endpoint: str = "/subject_types"
+    warehouse_subject_subtypes_endpoint: str = "/subject_subtypes"
     query_engine: QueryEngine = "auto"
 
     @field_validator("server", mode="before")
@@ -469,6 +475,24 @@ class ERWarehouseClient(BaseModel):
             )
         return table
 
+    async def _post_search(
+        self,
+        route: str,
+        query: BaseModel,
+        params: dict[str, Any],
+    ) -> httpx.Response:
+        """POST a query to a non-streaming ``/search`` route and return the fully read response."""
+        async with self._httpx_client() as client:
+            return await client.post(
+                route,
+                json=query.model_dump(
+                    mode="json", exclude_none=True, exclude={"tenant_domain"}
+                ),
+                params=params,
+                headers=self._get_auth_headers(),
+                timeout=600,
+            )
+
     async def _fetch_details_schema(
         self,
         route: str,
@@ -492,29 +516,20 @@ class ERWarehouseClient(BaseModel):
         params: dict[str, Any] = {"store_type": query_engine, "format": fmt}
         if parse_detail_datetimes:
             params["parse_detail_datetimes"] = True
-        async with self._httpx_client() as client:
-            response = await client.post(
-                route,
-                json=query.model_dump(
-                    mode="json", exclude_none=True, exclude={"tenant_domain"}
-                ),
-                params=params,
-                headers=self._get_auth_headers(),
-                timeout=600,
-            )
-            # Only the warehouse's own 404 means an unknown type; a das 404
-            # (``{"status": ...}``) or FastAPI's default "Not Found" means the
-            # route itself is missing.
-            if (
-                response.status_code == 404
-                and not_found_hint is not None
-                and _is_unknown_key_error(response)
-            ):
-                raise ValueError(_http_detail(response) or not_found_hint)
-            _raise_for_status_with_detail(response)
-            if fmt == "json":
-                return response.json()
-            return pa.ipc.read_schema(pa.py_buffer(response.content))
+        response = await self._post_search(route, query, params)
+        # Only the warehouse's own 404 means an unknown type; a das 404
+        # (``{"status": ...}``) or FastAPI's default "Not Found" means the
+        # route itself is missing.
+        if (
+            response.status_code == 404
+            and not_found_hint is not None
+            and _is_unknown_key_error(response)
+        ):
+            raise ValueError(_http_detail(response) or not_found_hint)
+        _raise_for_status_with_detail(response)
+        if fmt == "json":
+            return response.json()
+        return pa.ipc.read_schema(pa.py_buffer(response.content))
 
     async def _fetch_event_schema(
         self,
@@ -589,6 +604,83 @@ class ERWarehouseClient(BaseModel):
             fmt=fmt,
             query_engine=query_engine,
         )
+
+    async def _fetch_subject_types_arrow(
+        self,
+        query: SubjectTypesQuery,
+        query_engine: QueryEngine = "auto",
+    ) -> pa.Table:
+        """Internal async method to fetch subject types as Arrow table."""
+        async with self._httpx_client() as client:
+            table = await _search_table(
+                client=client,
+                route=f"{self.warehouse_subject_types_endpoint}/search",
+                query=query,
+                headers=self._get_auth_headers(),
+                store_type=query_engine,
+            )
+        return table
+
+    async def _fetch_subject_subtypes_arrow(
+        self,
+        query: SubjectSubtypesQuery,
+        query_engine: QueryEngine = "auto",
+    ) -> pa.Table:
+        """Internal async method to fetch subject sub-types as Arrow table."""
+        async with self._httpx_client() as client:
+            table = await _search_table(
+                client=client,
+                route=f"{self.warehouse_subject_subtypes_endpoint}/search",
+                query=query,
+                headers=self._get_auth_headers(),
+                store_type=query_engine,
+            )
+        return table
+
+    async def _fetch_subject_subtype_schema(
+        self,
+        query: SubjectSubtypeSchemaQuery,
+        *,
+        parse_detail_datetimes: bool,
+        fmt: Literal["arrow", "json"],
+        query_engine: QueryEngine = "auto",
+    ) -> "pa.Schema | dict[str, Any]":
+        """Fetch one subject sub-type's type_details schema."""
+        return await self._fetch_details_schema(
+            f"{self.warehouse_subject_subtypes_endpoint}/search/schema",
+            query,
+            parse_detail_datetimes=parse_detail_datetimes,
+            fmt=fmt,
+            query_engine=query_engine,
+            not_found_hint=(
+                f"Subject sub-type {query.subject_subtype!r} not found for this tenant."
+            ),
+        )
+
+    async def _fetch_subject_subtype_schemas(
+        self,
+        query: SubjectSubtypeSchemasQuery,
+        *,
+        parse_detail_datetimes: bool,
+        query_engine: QueryEngine = "auto",
+    ) -> list[dict[str, Any]]:
+        """Fetch the schema of every listed subject sub-type as JSON."""
+        params: dict[str, Any] = {"store_type": query_engine}
+        if parse_detail_datetimes:
+            params["parse_detail_datetimes"] = True
+        response = await self._post_search(
+            f"{self.warehouse_subject_subtypes_endpoint}/search/schemas",
+            query,
+            params,
+        )
+        _raise_for_status_with_detail(response)
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError(
+                f"Expected a JSON list from {response.request.url.path}, "
+                f"got {type(payload).__name__}."
+            )
+        return payload
 
     def _run_async(self, coro):
         """Run an async coroutine synchronously.
@@ -1386,6 +1478,179 @@ class ERWarehouseClient(BaseModel):
                 query,
                 parse_detail_datetimes=parse_detail_datetimes,
                 fmt=format,
+                query_engine=engine,
+            )
+        )
+
+    # -------------------------------------------------------------------------
+    # Subject type, sub-type and sub-type schema discovery
+    # -------------------------------------------------------------------------
+
+    def get_subject_types(
+        self,
+        include_inactive: bool = False,
+        include_subtypes: bool = False,
+        query_engine: QueryEngine | None = None,
+    ) -> pa.Table:
+        """Get subject types from the EarthRanger Data Warehouse.
+
+        The returned table provides the ``value`` -> ``display`` mapping used
+        to resolve subject type display names.
+
+        Args:
+            include_inactive: If True, include inactive subject types (and
+                inactive sub-types when ``include_subtypes`` is set); if False
+                (default), only active ones.
+            include_subtypes: If True, add a ``subtypes`` list column with each
+                type's sub-types.
+            query_engine: Backend engine to use. Defaults to the client-level
+                setting (``self.query_engine``).
+
+        Returns:
+            PyArrow Table with subject types, with every column the warehouse
+            sends. Schema: SUBJECT_TYPES_SCHEMA_V1, or
+            SUBJECT_TYPES_WITH_SUBTYPES_SCHEMA_V1 with ``include_subtypes``.
+        """
+        engine = query_engine or self.query_engine
+        query = SubjectTypesQuery(
+            include_inactive=include_inactive,
+            include_subtypes=include_subtypes,
+        )
+        return self._run_async(
+            self._fetch_subject_types_arrow(query, query_engine=engine)
+        )
+
+    def get_subject_subtypes(
+        self,
+        subject_type: list[str] | None = None,
+        include_inactive: bool = False,
+        query_engine: QueryEngine | None = None,
+    ) -> pa.Table:
+        """Get subject sub-types from the EarthRanger Data Warehouse.
+
+        Args:
+            subject_type: List of parent subject type values to filter by.
+                None (default) = no type filter.
+            include_inactive: If True, include inactive sub-types and
+                sub-types of inactive types; if False (default), only active
+                sub-types of active types.
+            query_engine: Backend engine to use. Defaults to the client-level
+                setting (``self.query_engine``).
+
+        Returns:
+            PyArrow Table with subject sub-types, with every column the
+            warehouse sends. Schema: SUBJECT_SUBTYPES_SCHEMA_V1.
+        """
+        engine = query_engine or self.query_engine
+        query = SubjectSubtypesQuery(
+            subject_type=subject_type,
+            include_inactive=include_inactive,
+        )
+        return self._run_async(
+            self._fetch_subject_subtypes_arrow(query, query_engine=engine)
+        )
+
+    @overload
+    def get_subject_subtype_schema(
+        self,
+        subject_subtype: str,
+        *,
+        parse_detail_datetimes: bool = ...,
+        format: Literal["arrow"] = ...,
+        query_engine: QueryEngine | None = ...,
+    ) -> pa.Schema: ...
+
+    @overload
+    def get_subject_subtype_schema(
+        self,
+        subject_subtype: str,
+        *,
+        parse_detail_datetimes: bool = ...,
+        format: Literal["json"],
+        query_engine: QueryEngine | None = ...,
+    ) -> dict[str, Any]: ...
+
+    def get_subject_subtype_schema(
+        self,
+        subject_subtype: str,
+        *,
+        parse_detail_datetimes: bool = False,
+        format: Literal["arrow", "json"] = "arrow",
+        query_engine: QueryEngine | None = None,
+    ) -> "pa.Schema | dict[str, Any]":
+        """Discover the typed ``type_details`` schema for one subject sub-type.
+
+        Reads the warehouse ``/subject_subtypes/search/schema`` discovery
+        endpoint, which serves exactly one sub-type. A sub-type schema stands
+        alone: it is not merged with its subject type's schema.
+
+        Args:
+            subject_subtype: The single sub-type ``value`` (slug) or UUID.
+            parse_detail_datetimes: If True, return the datetime-typed variant
+                (JSON-Schema ``date-time`` -> ``timestamp(ns, UTC)``, ``date``
+                -> ``date32``).
+            format: ``"arrow"`` (default) returns a ``pa.Schema`` whose
+                ``type_details`` field is the derived struct; ``"json"``
+                returns an informational ``{field: type_str}`` mapping.
+            query_engine: Backend engine to use. Defaults to the client-level
+                setting (``self.query_engine``).
+
+        Returns:
+            A ``pa.Schema`` (format="arrow") or a ``dict[str, Any]``
+            (format="json"). A known sub-type with no schema yields an empty
+            struct.
+
+        Raises:
+            ValueError: If the sub-type is unknown for this tenant.
+        """
+        engine = query_engine or self.query_engine
+        query = SubjectSubtypeSchemaQuery(subject_subtype=subject_subtype)
+        return self._run_async(
+            self._fetch_subject_subtype_schema(
+                query,
+                parse_detail_datetimes=parse_detail_datetimes,
+                fmt=format,
+                query_engine=engine,
+            )
+        )
+
+    def get_subject_subtype_schemas(
+        self,
+        subject_type: list[str] | None = None,
+        include_inactive: bool = False,
+        *,
+        parse_detail_datetimes: bool = False,
+        query_engine: QueryEngine | None = None,
+    ) -> list[dict[str, Any]]:
+        """Get the schema of every listed subject sub-type.
+
+        Reads the warehouse ``/subject_subtypes/search/schemas`` endpoint, with
+        the same filters and order as ``get_subject_subtypes``.
+
+        Args:
+            subject_type: List of parent subject type values to filter by.
+                None (default) = no type filter.
+            include_inactive: If True, include inactive sub-types and
+                sub-types of inactive types; if False (default), only active
+                sub-types of active types.
+            parse_detail_datetimes: If True, return the datetime-typed variant
+                of each schema.
+            query_engine: Backend engine to use. Defaults to the client-level
+                setting (``self.query_engine``).
+
+        Returns:
+            The route's JSON list unchanged, one item per sub-type:
+            ``{value, display, subject_type, schema: {field: type_str}}``.
+        """
+        engine = query_engine or self.query_engine
+        query = SubjectSubtypeSchemasQuery(
+            subject_type=subject_type,
+            include_inactive=include_inactive,
+        )
+        return self._run_async(
+            self._fetch_subject_subtype_schemas(
+                query,
+                parse_detail_datetimes=parse_detail_datetimes,
                 query_engine=engine,
             )
         )
