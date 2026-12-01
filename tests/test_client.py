@@ -11,7 +11,11 @@ from ecoscope_earthranger_io_core.client import (
     _ERROR_BODY_MAX_CHARS,
     ERWarehouseClient,
 )
-from ecoscope_earthranger_io_core.query import EventsQuery, PatrolTypeSchemaQuery
+from ecoscope_earthranger_io_core.query import (
+    EventsQuery,
+    PatrolTypeSchemaQuery,
+    SubjectSubtypeSchemasQuery,
+)
 
 DAS_PREFIX = "/api/datasets/v1.0"
 # The only query params das forwards to the warehouse; it drops every other one.
@@ -26,12 +30,15 @@ SINCE = "2024-01-01T00:00:00"
 UNTIL = "2024-01-31T00:00:00"
 
 
-def _arrow_stream() -> bytes:
-    table = pa.table({"id": pa.array(["a"], type=pa.string())})
+def _stream_of(table: pa.Table) -> bytes:
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
     return sink.getvalue().to_pybytes()
+
+
+def _arrow_stream() -> bytes:
+    return _stream_of(pa.table({"id": pa.array(["a"], type=pa.string())}))
 
 
 def _arrow_schema(name: str) -> bytes:
@@ -41,11 +48,15 @@ def _arrow_schema(name: str) -> bytes:
 
 def _ok_response(request: httpx.Request) -> httpx.Response:
     path = request.url.path
+    if path.endswith("/subject_subtypes/search/schemas"):
+        return httpx.Response(200, json=[])
     if request.url.params.get("format") == "json":
         return httpx.Response(200, json={"weather": "string"})
     if path.endswith("/search/segments/schema"):
         return httpx.Response(200, content=_arrow_schema("segment_details"))
-    if path.endswith("/patrols/search/schema"):
+    if path.endswith("/patrols/search/schema") or path.endswith(
+        "/subject_subtypes/search/schema"
+    ):
         return httpx.Response(200, content=_arrow_schema("type_details"))
     if path.endswith("/events/search/schema"):
         return httpx.Response(200, content=_arrow_schema("event_details"))
@@ -138,7 +149,7 @@ def test_makes_no_status_call(wire) -> None:
 
 
 # -------------------------------------------------------------------------
-# The eight das routes
+# The das routes
 # -------------------------------------------------------------------------
 
 _ROUTE_CALLS: dict[str, tuple[Callable[[ERWarehouseClient], Any], dict[str, Any]]] = {
@@ -169,6 +180,22 @@ _ROUTE_CALLS: dict[str, tuple[Callable[[ERWarehouseClient], Any], dict[str, Any]
         {"patrol_type_value": "routine_patrol"},
     ),
     "patrols/search/segments/schema": (lambda c: c.get_segment_schema(), {}),
+    "subject_types/search": (
+        lambda c: c.get_subject_types(),
+        {"include_inactive": False, "include_subtypes": False},
+    ),
+    "subject_subtypes/search": (
+        lambda c: c.get_subject_subtypes(subject_type=["wildlife"]),
+        {"subject_type": ["wildlife"], "include_inactive": False},
+    ),
+    "subject_subtypes/search/schema": (
+        lambda c: c.get_subject_subtype_schema("elephant"),
+        {"subject_subtype": "elephant"},
+    ),
+    "subject_subtypes/search/schemas": (
+        lambda c: c.get_subject_subtype_schemas(subject_type=["wildlife"]),
+        {"subject_type": ["wildlife"], "include_inactive": False},
+    ),
 }
 
 
@@ -201,8 +228,14 @@ def test_tenant_domain_set_on_the_query_is_never_sent(wire) -> None:
             fmt="arrow",
         )
     )
+    asyncio.run(
+        client._fetch_subject_subtype_schemas(
+            SubjectSubtypeSchemasQuery(tenant_domain="x"),
+            parse_detail_datetimes=False,
+        )
+    )
 
-    assert len(wire.requests) == 2
+    assert len(wire.requests) == 3
     for request in wire.requests:
         body = _body(request)
         assert "tenant_domain" not in body
@@ -383,3 +416,216 @@ def test_token_stays_out_of_repr_and_errors(wire) -> None:
 
     assert "er-token" not in repr(client)
     assert "er-token" not in str(exc_info.value)
+
+
+# -------------------------------------------------------------------------
+# Subject types, sub-types and sub-type schemas
+# -------------------------------------------------------------------------
+
+
+def test_get_subject_types_sends_filters_and_returns_every_column(wire) -> None:
+    subtype = pa.struct([("value", pa.string()), ("display", pa.string())])
+    table = pa.table(
+        {
+            "id": pa.array(["t1"], type=pa.string()),
+            "value": pa.array(["wildlife"], type=pa.string()),
+            "subtypes": pa.array(
+                [[{"value": "elephant", "display": "Elephant"}]],
+                type=pa.list_(subtype),
+            ),
+            "future_column": pa.array([1], type=pa.int64()),
+        }
+    )
+    wire.respond_with(lambda request: httpx.Response(200, content=_stream_of(table)))
+
+    result = _client().get_subject_types(
+        include_inactive=True, include_subtypes=True, query_engine="iceberg-dd"
+    )
+
+    (request,) = wire.requests
+    assert request.url.path == f"{DAS_PREFIX}/subject_types/search"
+    assert _body(request) == {"include_inactive": True, "include_subtypes": True}
+    assert dict(request.url.params) == {"store_type": "iceberg-dd"}
+    assert request.headers["Authorization"] == "Bearer er-token"
+    assert result.equals(table)
+    assert result.column("subtypes").to_pylist() == [
+        [{"value": "elephant", "display": "Elephant"}]
+    ]
+
+
+def test_get_subject_subtypes_sends_filters_and_returns_every_column(wire) -> None:
+    table = pa.table(
+        {
+            "value": pa.array(["elephant"], type=pa.string()),
+            "subject_type": pa.array(["wildlife"], type=pa.string()),
+            "future_column": pa.array(["x"], type=pa.string()),
+        }
+    )
+    wire.respond_with(lambda request: httpx.Response(200, content=_stream_of(table)))
+
+    result = _client().get_subject_subtypes(
+        subject_type=["wildlife", "person"], include_inactive=True
+    )
+
+    (request,) = wire.requests
+    assert request.url.path == f"{DAS_PREFIX}/subject_subtypes/search"
+    assert _body(request) == {
+        "subject_type": ["wildlife", "person"],
+        "include_inactive": True,
+    }
+    assert dict(request.url.params) == {"store_type": "auto"}
+    assert request.headers["Authorization"] == "Bearer er-token"
+    assert result.equals(table)
+
+
+def test_get_subject_subtypes_omits_an_unset_type_filter(wire) -> None:
+    _client().get_subject_subtypes()
+
+    (request,) = wire.requests
+    assert _body(request) == {"include_inactive": False}
+
+
+def test_get_subject_subtype_schema_arrow(wire) -> None:
+    schema = _client().get_subject_subtype_schema("elephant")
+
+    (request,) = wire.requests
+    assert request.url.path == f"{DAS_PREFIX}/subject_subtypes/search/schema"
+    assert _body(request) == {"subject_subtype": "elephant"}
+    assert dict(request.url.params) == {"store_type": "auto", "format": "arrow"}
+    assert request.headers["Authorization"] == "Bearer er-token"
+    assert schema.field("type_details").type == pa.struct([("weather", pa.string())])
+
+
+def test_get_subject_subtype_schema_json_with_parsed_datetimes(wire) -> None:
+    mapping = _client().get_subject_subtype_schema(
+        "elephant", parse_detail_datetimes=True, format="json"
+    )
+
+    (request,) = wire.requests
+    assert dict(request.url.params) == {
+        "store_type": "auto",
+        "format": "json",
+        "parse_detail_datetimes": "true",
+    }
+    assert mapping == {"weather": "string"}
+
+
+def test_subject_subtype_schema_404_from_the_warehouse_raises_value_error(
+    wire,
+) -> None:
+    wire.respond_with(
+        lambda request: httpx.Response(
+            404,
+            json={"detail": "Subject sub-type 'x' not found for this tenant."},
+        )
+    )
+
+    with pytest.raises(ValueError, match="Subject sub-type 'x' not found"):
+        _client().get_subject_subtype_schema("x")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": {"code": 404, "message": "Not found", "detail": None}},
+        {"detail": "Not Found"},
+    ],
+    ids=["das", "missing_route"],
+)
+def test_subject_subtype_schema_route_404_raises_http_status_error(
+    wire, payload: dict
+) -> None:
+    wire.respond_with(lambda request: httpx.Response(404, json=payload))
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        _client().get_subject_subtype_schema("x")
+
+    assert exc_info.value.response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.get_subject_types(),
+        lambda c: c.get_subject_subtypes(),
+        lambda c: c.get_subject_subtype_schema("x"),
+        lambda c: c.get_subject_subtype_schemas(),
+    ],
+    ids=["types", "subtypes", "schema", "schemas"],
+)
+def test_subject_type_reads_surface_a_403_as_http_status_error(
+    wire, call: Callable[[ERWarehouseClient], Any]
+) -> None:
+    wire.respond_with(lambda request: httpx.Response(403, json=_DAS_ERROR))
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        call(_client())
+
+    assert exc_info.value.response.status_code == 403
+    assert "You do not have permission" in str(exc_info.value).splitlines()[0]
+
+
+def test_get_subject_subtype_schemas_returns_the_list_unchanged(wire) -> None:
+    payload = [
+        {
+            "value": "elephant",
+            "display": "Elephant",
+            "subject_type": "wildlife",
+            "schema": {"collar_id": "string"},
+            "future_key": 1,
+        },
+        {
+            "value": "ranger",
+            "display": "Ranger",
+            "subject_type": "person",
+            "schema": {},
+        },
+    ]
+    wire.respond_with(lambda request: httpx.Response(200, json=payload))
+
+    result = _client().get_subject_subtype_schemas(
+        subject_type=["wildlife", "person"],
+        include_inactive=True,
+        parse_detail_datetimes=True,
+        query_engine="iceberg-dd",
+    )
+
+    (request,) = wire.requests
+    assert request.url.path == f"{DAS_PREFIX}/subject_subtypes/search/schemas"
+    assert _body(request) == {
+        "subject_type": ["wildlife", "person"],
+        "include_inactive": True,
+    }
+    assert dict(request.url.params) == {
+        "store_type": "iceberg-dd",
+        "parse_detail_datetimes": "true",
+    }
+    assert request.headers["Authorization"] == "Bearer er-token"
+    assert result == payload
+
+
+def test_get_subject_subtype_schemas_sends_no_unset_options(wire) -> None:
+    assert _client().get_subject_subtype_schemas() == []
+
+    (request,) = wire.requests
+    assert _body(request) == {"include_inactive": False}
+    assert dict(request.url.params) == {"store_type": "auto"}
+
+
+_SUBJECT_ROUTES = [r for r in _ROUTE_CALLS if r.startswith("subject_")]
+
+
+@pytest.mark.parametrize("route", _SUBJECT_ROUTES)
+def test_subject_reads_use_the_client_query_engine_by_default(wire, route) -> None:
+    call, _ = _ROUTE_CALLS[route]
+    call(_client(query_engine="iceberg-dd"))
+
+    (request,) = wire.requests
+    assert request.url.params.get("store_type") == "iceberg-dd"
+
+
+def test_get_subject_subtype_schemas_rejects_a_non_list_response(wire) -> None:
+    wire.respond_with(lambda request: httpx.Response(200, json={"detail": "x"}))
+
+    with pytest.raises(ValueError, match="Expected a JSON list"):
+        _client().get_subject_subtype_schemas()
