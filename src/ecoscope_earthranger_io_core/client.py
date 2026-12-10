@@ -1,15 +1,18 @@
 import asyncio
+import base64
 import io
 import json
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
-from typing import Any, Literal, overload
+from typing import Any, Literal, TypeVar, overload
 from urllib.parse import urlparse
 
 import httpx
 import pyarrow as pa
-from pydantic import BaseModel, SecretStr, field_validator
+from pydantic import BaseModel, PrivateAttr, SecretStr, field_validator
 
 from ecoscope_earthranger_io_core.arrow import (
     DETAIL_FLATTEN_PREFIXES,
@@ -26,11 +29,28 @@ from ecoscope_earthranger_io_core.query import (
     PatrolTypesQuery,
     QueryEngine,
     SegmentSchemaQuery,
+    _TenantQuery,
 )
 
 
+_Q = TypeVar("_Q", bound=_TenantQuery)
+
+
+@dataclass(frozen=True)
+class _ReadPath:
+    """Where and how one query reads the warehouse, picked per query."""
+
+    base_url: str
+    headers: dict[str, str] = field(repr=False)
+    # Set only on the direct path; through das the tenant comes from the token.
+    tenant_domain: str | None = None
+
+    def scope(self, query: _Q) -> _Q:
+        return query.model_copy(update={"tenant_domain": self.tenant_domain})
+
+
 def _is_unknown_key_error(response: httpx.Response) -> bool:
-    """True for a warehouse ``{"detail": ...}`` body passed through by das.
+    """True for a warehouse ``{"detail": ...}`` body, direct or passed through by das.
 
     FastAPI's default ``{"detail": "Not Found"}`` means the route itself is
     missing on the warehouse, not that the requested key is unknown.
@@ -248,8 +268,8 @@ def _assert_typed_type_details(patrols: pa.Table) -> None:
 async def _search_table(
     client: httpx.AsyncClient,
     route: str,
-    query: BaseModel,
-    headers: dict[str, str] | None = None,
+    query: _TenantQuery,
+    path: _ReadPath,
     store_type: QueryEngine | None = None,
 ) -> pa.Table:
     """Read an Arrow IPC stream from a warehouse ``/search`` route.
@@ -273,7 +293,7 @@ async def _search_table(
         client: The httpx async client.
         route: The API route to call.
         query: A Pydantic model specifying the query filters (sent as the body).
-        headers: Optional headers to include.
+        path: The read path; it sets the auth headers and scopes the tenant.
         store_type: Optional store type to pass as a query parameter
             (maps to the DWH API's ``store_type`` param).
     """
@@ -282,13 +302,13 @@ async def _search_table(
         params["store_type"] = store_type
     # mode="json" so datetime fields serialize to ISO strings; the plain dump
     # leaves datetime objects that json= cannot encode.
-    body = query.model_dump(mode="json", exclude_none=True, exclude={"tenant_domain"})
+    body = path.scope(query).model_dump(mode="json", exclude_none=True)
     async with client.stream(
         "POST",
         route,
         json=body,
         params=params,
-        headers=headers,
+        headers=path.headers,
         timeout=600,
     ) as response:
         await _araise_for_status_with_detail(response)
@@ -314,14 +334,25 @@ class ERWarehouseClient(BaseModel):
     Implements the EarthRangerClientProtocol interface for use as a drop-in replacement
     for EarthRangerIO / EarthRangerClient in ecoscope-workflows.
 
-    Requests go through the das proxy at ``https://{server}/api/datasets/v1.0``
-    (override with ``warehouse_base_url``, used as is), authenticated with the
-    EarthRanger token as ``Authorization: Bearer <token>``. The
-    ``warehouse_base_url`` override receives the same Bearer header, so it must
-    point to a trusted das (or test) host. das resolves the
-    tenant and the caller's read grants from that token and forwards them to
-    the warehouse, so requests carry no ``tenant_domain``. das proxies only the
-    POST ``/search`` routes, so every read sends its filters as a JSON body.
+    Before each read the client calls the EarthRanger status endpoint
+    (``GET https://{server}/api/v1.0/status``) and picks the read path from the
+    site's ``datasets_api`` preview flag:
+
+    - Flag on: requests go through the das proxy at
+      ``https://{server}/api/datasets/v1.0``, authenticated with the
+      EarthRanger token as ``Authorization: Bearer <token>``. das resolves the
+      tenant and the caller's read grants from that token, so requests carry
+      no ``tenant_domain``.
+    - Flag off or missing: requests go directly to the warehouse API at the
+      status response's ``dwh_settings.api_url``, authenticated with the
+      EarthRanger token as ``X-EarthRanger-API-Token`` plus a Google Cloud ID
+      token (Application Default Credentials) as ``Authorization: Bearer``.
+      Every query body carries ``tenant_domain=server``.
+
+    ``warehouse_base_url``, when set, replaces the base URL of whichever path
+    the flag picks and receives that path's auth headers, so it must point to a
+    trusted host. Both paths use the POST ``/search`` routes, so every read
+    sends its filters as a JSON body.
 
     Example:
         >>> from pydantic import SecretStr
@@ -357,13 +388,17 @@ class ERWarehouseClient(BaseModel):
     warehouse_patrol_types_endpoint: str = "/patrol_types"
     query_engine: QueryEngine = "auto"
 
+    _cached_id_token: SecretStr | None = PrivateAttr(default=None)
+    _id_token_audience: str | None = PrivateAttr(default=None)
+    _id_token_expiry: float = PrivateAttr(default=0.0)
+
     @field_validator("server", mode="before")
     @classmethod
     def _normalize_server(cls, v: str) -> str:
         """Normalize ``server`` to ``host[:port]``.
 
         Strips scheme, path, query, and fragment so that downstream
-        interpolation into ``https://{server}/api/datasets/v1.0`` always yields a
+        interpolation into ``https://{server}/api/...`` always yields a
         well-formed URL, regardless of how the caller supplied the value.
         """
         if not isinstance(v, str) or not v.strip():
@@ -394,29 +429,158 @@ class ERWarehouseClient(BaseModel):
         return self.token
 
     @property
-    def _base_url(self) -> str:
-        return self.warehouse_base_url or f"https://{self.server}/api/datasets/v1.0"
+    def _status_url(self) -> str:
+        return f"https://{self.server}/api/v1.0/status"
+
+    async def _fetch_status_data(self) -> dict[str, Any]:
+        """Return the ``data`` object of the site's status response.
+
+        A ``null`` ``data`` reads as empty, which means the direct path.
+
+        Raises:
+            httpx.HTTPStatusError: If the status endpoint returns an error.
+            ConnectionError: If the status endpoint cannot be reached.
+            ValueError: If the response is not a JSON object with an object
+                (or null) ``data``.
+        """
+        url = self._status_url
+        async with httpx.AsyncClient() as client:
+            try:
+                response = await client.get(url, timeout=30.0)
+            except httpx.RequestError as exc:
+                raise ConnectionError(
+                    f"Could not reach the EarthRanger status endpoint {url} "
+                    f"to pick the warehouse read path: {exc}"
+                ) from exc
+            _raise_for_status_with_detail(response)
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or not isinstance(data, dict | None):
+            raise ValueError(
+                f"Status response from {url} is not a JSON object with a "
+                "'data' object, so the warehouse read path cannot be picked."
+            )
+        return data or {}
+
+    async def _resolve_read_path(self) -> _ReadPath:
+        """Pick the read path for one public call from the site's status.
+
+        Not cached, so a change of the ``datasets_api`` flag applies to the
+        next call on the same client.
+
+        Raises:
+            httpx.HTTPStatusError: If the status endpoint returns an error.
+            ConnectionError: If the status endpoint cannot be reached.
+            KeyError: If the flag is off and the status response is missing
+                ``data.dwh_settings.api_url``.
+            ValueError: If the status response is malformed; or the flag is
+                off and ``api_url`` is empty or not https, or the base URL has
+                no hostname to use as the ID token audience.
+        """
+        data = await self._fetch_status_data()
+        preview_features = data.get("preview_features")
+        if not isinstance(preview_features, dict):
+            preview_features = {}
+        # Only a JSON true opts in, so a malformed flag never switches a site
+        # off the direct path it has always used.
+        if preview_features.get("datasets_api") is True:
+            return _ReadPath(
+                base_url=self.warehouse_base_url
+                or f"https://{self.server}/api/datasets/v1.0",
+                headers={"Authorization": f"Bearer {self._token.get_secret_value()}"},
+            )
+
+        base_url = self.warehouse_base_url or self._status_api_url(data)
+        audience = urlparse(base_url).hostname
+        if not audience:
+            raise ValueError(
+                f"Could not extract a valid hostname from warehouse URL: {base_url!r}"
+            )
+        return _ReadPath(
+            base_url=base_url,
+            headers={
+                "X-EarthRanger-API-Token": self._token.get_secret_value(),
+                "Authorization": (
+                    f"Bearer {self._get_id_token(audience).get_secret_value()}"
+                ),
+            },
+            tenant_domain=self.server,
+        )
+
+    def _status_api_url(self, data: dict[str, Any]) -> str:
+        try:
+            api_url: str = data["dwh_settings"]["api_url"]
+        except (KeyError, TypeError) as exc:
+            raise KeyError(
+                f"Status response from {self._status_url} "
+                "is missing 'data.dwh_settings.api_url'"
+            ) from exc
+        if not api_url:
+            raise ValueError(
+                f"Status response from {self._status_url} "
+                "returned an empty 'data.dwh_settings.api_url'"
+            )
+        # The ER token and the Google ID token travel to this URL.
+        if not isinstance(api_url, str) or urlparse(api_url).scheme != "https":
+            raise ValueError(
+                f"Status response from {self._status_url} returned a "
+                f"non-https 'data.dwh_settings.api_url': {api_url!r}"
+            )
+        return api_url
+
+    def _get_id_token(self, audience: str) -> SecretStr:
+        """Return a Google Cloud ID token for *audience*, with caching.
+
+        Uses Application Default Credentials so it works with user credentials
+        locally (``gcloud auth application-default login``) and with
+        service-account or metadata-server credentials in cloud environments.
+        """
+        if (
+            self._cached_id_token
+            and self._id_token_audience == audience
+            and time.time() < self._id_token_expiry - 300
+        ):
+            return self._cached_id_token
+
+        from google.auth.transport.requests import (  # type: ignore[import-untyped]
+            Request,
+        )
+        from google.oauth2 import id_token  # type: ignore[import-untyped]
+
+        raw_token: str = id_token.fetch_id_token(Request(), audience)
+
+        payload = raw_token.split(".")[1]
+        padding = 4 - len(payload) % 4
+        if padding != 4:
+            payload += "=" * padding
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        self._id_token_expiry = float(claims.get("exp", 0))
+        self._id_token_audience = audience
+        self._cached_id_token = SecretStr(raw_token)
+        return self._cached_id_token
 
     @asynccontextmanager
-    async def _httpx_client(self):
-        async with httpx.AsyncClient(base_url=self._base_url) as client:
+    async def _httpx_client(self, path: _ReadPath):
+        async with httpx.AsyncClient(base_url=path.base_url) as client:
             yield client
-
-    def _get_auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token.get_secret_value()}"}
 
     async def _fetch_observations_arrow(
         self,
         query: ObservationsQuery,
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> pa.Table:
         """Internal async method to fetch observations as Arrow table."""
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             table = await _search_table(
                 client=client,
                 route=f"{self.warehouse_observations_endpoint}/search/stream/arrow",
                 query=query,
-                headers=self._get_auth_headers(),
+                path=path,
                 store_type=query_engine,
             )
         return table
@@ -425,14 +589,16 @@ class ERWarehouseClient(BaseModel):
         self,
         query: PatrolsQuery,
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> pa.Table:
         """Internal async method to fetch patrols as Arrow table."""
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             table = await _search_table(
                 client=client,
                 route=f"{self.warehouse_patrols_endpoint}/search/stream/arrow",
                 query=query,
-                headers=self._get_auth_headers(),
+                path=path,
                 store_type=query_engine,
             )
         return table
@@ -441,14 +607,16 @@ class ERWarehouseClient(BaseModel):
         self,
         query: EventsQuery,
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> pa.Table:
         """Internal async method to fetch events as Arrow table."""
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             table = await _search_table(
                 client=client,
                 route=f"{self.warehouse_events_endpoint}/search/stream/arrow",
                 query=query,
-                headers=self._get_auth_headers(),
+                path=path,
                 store_type=query_engine,
             )
         return table
@@ -457,14 +625,16 @@ class ERWarehouseClient(BaseModel):
         self,
         query: EventTypesQuery,
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> pa.Table:
         """Internal async method to fetch event types as Arrow table."""
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             table = await _search_table(
                 client=client,
                 route=f"{self.warehouse_event_types_endpoint}/search",
                 query=query,
-                headers=self._get_auth_headers(),
+                path=path,
                 store_type=query_engine,
             )
         return table
@@ -472,12 +642,13 @@ class ERWarehouseClient(BaseModel):
     async def _fetch_details_schema(
         self,
         route: str,
-        query: BaseModel,
+        query: _TenantQuery,
         *,
         parse_detail_datetimes: bool,
         fmt: Literal["arrow", "json"],
         query_engine: QueryEngine = "auto",
         not_found_hint: str | None = None,
+        path: _ReadPath | None = None,
     ) -> "pa.Schema | dict[str, Any]":
         """Fetch a details-struct schema from one of the discovery endpoints.
 
@@ -492,19 +663,18 @@ class ERWarehouseClient(BaseModel):
         params: dict[str, Any] = {"store_type": query_engine, "format": fmt}
         if parse_detail_datetimes:
             params["parse_detail_datetimes"] = True
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             response = await client.post(
                 route,
-                json=query.model_dump(
-                    mode="json", exclude_none=True, exclude={"tenant_domain"}
-                ),
+                json=path.scope(query).model_dump(mode="json", exclude_none=True),
                 params=params,
-                headers=self._get_auth_headers(),
+                headers=path.headers,
                 timeout=600,
             )
-            # Only the warehouse's own 404 means an unknown type; a das 404
-            # (``{"status": ...}``) or FastAPI's default "Not Found" means the
-            # route itself is missing.
+            # Only the warehouse's own 404, direct or passed through by das,
+            # means an unknown type; a das 404 (``{"status": ...}``) or
+            # FastAPI's default "Not Found" means the route itself is missing.
             if (
                 response.status_code == 404
                 and not_found_hint is not None
@@ -523,6 +693,7 @@ class ERWarehouseClient(BaseModel):
         parse_detail_datetimes: bool,
         fmt: Literal["arrow", "json"],
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> "pa.Schema | dict[str, Any]":
         """Fetch the event_details schema from /events/search/schema."""
         return await self._fetch_details_schema(
@@ -531,20 +702,23 @@ class ERWarehouseClient(BaseModel):
             parse_detail_datetimes=parse_detail_datetimes,
             fmt=fmt,
             query_engine=query_engine,
+            path=path,
         )
 
     async def _fetch_patrol_types_arrow(
         self,
         query: PatrolTypesQuery,
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> pa.Table:
         """Internal async method to fetch patrol types as Arrow table."""
-        async with self._httpx_client() as client:
+        path = path or await self._resolve_read_path()
+        async with self._httpx_client(path) as client:
             table = await _search_table(
                 client=client,
                 route=f"{self.warehouse_patrol_types_endpoint}/search",
                 query=query,
-                headers=self._get_auth_headers(),
+                path=path,
                 store_type=query_engine,
             )
         return table
@@ -556,6 +730,7 @@ class ERWarehouseClient(BaseModel):
         parse_detail_datetimes: bool,
         fmt: Literal["arrow", "json"],
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> "pa.Schema | dict[str, Any]":
         """Fetch one patrol type's type_details schema."""
         return await self._fetch_details_schema(
@@ -564,6 +739,7 @@ class ERWarehouseClient(BaseModel):
             parse_detail_datetimes=parse_detail_datetimes,
             fmt=fmt,
             query_engine=query_engine,
+            path=path,
             not_found_hint=(
                 f"Patrol type {query.patrol_type_value!r} not found for this site."
             ),
@@ -576,6 +752,7 @@ class ERWarehouseClient(BaseModel):
         parse_detail_datetimes: bool,
         fmt: Literal["arrow", "json"],
         query_engine: QueryEngine = "auto",
+        path: _ReadPath | None = None,
     ) -> "pa.Schema | dict[str, Any]":
         """Fetch the tenant's segment_details schema.
 
@@ -588,6 +765,7 @@ class ERWarehouseClient(BaseModel):
             parse_detail_datetimes=parse_detail_datetimes,
             fmt=fmt,
             query_engine=query_engine,
+            path=path,
         )
 
     def _run_async(self, coro):
