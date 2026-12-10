@@ -6,6 +6,8 @@ from datetime import datetime
 from typing import AsyncIterable, Callable
 from unittest.mock import patch
 
+from pydantic import SecretStr
+
 import httpx
 
 import pyarrow as pa
@@ -23,6 +25,7 @@ from ecoscope_earthranger_io_core.arrow import (
 )
 from ecoscope_earthranger_io_core.client import (
     ERWarehouseClient,
+    _ReadPath,
     _search_table,
 )
 from ecoscope_earthranger_io_core.query import ObservationsQuery
@@ -37,6 +40,26 @@ RecordBatchGeneratorGetter = Callable[
 @pytest.fixture
 def app():
     return _app
+
+
+_REAL_RESOLVE_READ_PATH = ERWarehouseClient._resolve_read_path
+
+# A das path with no headers, for calling _search_table directly.
+_TEST_PATH = _ReadPath(base_url="http://test", headers={})
+
+
+@pytest.fixture(autouse=True)
+def _das_read_path():
+    """Pin every client here to the das path; test_client covers the selection."""
+
+    async def _resolve(self):
+        return _ReadPath(
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {self._token.get_secret_value()}"},
+        )
+
+    with patch.object(ERWarehouseClient, "_resolve_read_path", _resolve):
+        yield
 
 
 @pytest.mark.asyncio
@@ -55,6 +78,7 @@ async def test__search_table(app: FastAPI, nrecords: int) -> None:
             client=client,
             route="/observations/search/stream/arrow",
             query=query,
+            path=_TEST_PATH,
         )
     # TODO:
     # - [ ] test schema conversion via query parameters
@@ -80,6 +104,7 @@ async def test__search_table_with_subject_group(app: FastAPI, nrecords: int) -> 
             client=client,
             route="/observations/search/stream/arrow",
             query=query,
+            path=_TEST_PATH,
         )
     assert isinstance(table, pa.Table)
     assert table.schema.equals(OBSERVATIONS_SCHEMA__ECOSCOPE_SLIM_V1)
@@ -111,6 +136,7 @@ async def test__search_table_raises_on_empty_stream() -> None:
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=query,
+                path=_TEST_PATH,
             )
 
 
@@ -153,6 +179,7 @@ async def test__search_table_returns_table_and_sends_filters_in_the_body() -> No
             client=client,
             route="/observations/search/stream/arrow",
             query=query,
+            path=_TEST_PATH,
             store_type="iceberg-dd",
         )
 
@@ -173,7 +200,7 @@ def test_client_get_subjectgroup_observations(
     """Test the sync get_subjectgroup_observations method returns PyArrow Table."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -211,7 +238,7 @@ def test_client_get_patrol_observations_with_patrol_filter(
     """Test the sync get_patrol_observations_with_patrol_filter returns PyArrow Table."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -269,7 +296,7 @@ def test_client_get_patrols_minimal(app: FastAPI) -> None:
     """Test the sync get_patrols_minimal method returns PyArrow Table with nested schema."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -315,7 +342,7 @@ def test_client_get_patrols_with_events(app: FastAPI) -> None:
     """
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -365,7 +392,7 @@ def test_client_get_patrol_observations(app: FastAPI) -> None:
     """Test get_patrol_observations with patrols_df from get_patrols_minimal."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -430,7 +457,7 @@ def test_client_query_engine_default_auto(
     captured_params: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -476,7 +503,7 @@ def test_client_query_engine_explicit_per_request(
     captured_params: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -522,7 +549,7 @@ def test_client_query_engine_client_level_default(
     captured_params: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -568,7 +595,7 @@ def test_client_query_engine_per_request_overrides_client_default(
     captured_params: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -612,7 +639,7 @@ def test_client_get_patrol_events(app: FastAPI) -> None:
     one row per event, with patrol/segment context attached."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -644,7 +671,7 @@ def test_client_get_patrol_events_event_type_filter(app: FastAPI) -> None:
     """A non-matching event_type filter yields an empty (schema-typed) table."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -671,7 +698,7 @@ def test_client_get_patrol_events_event_type_filter(app: FastAPI) -> None:
 def _events_mock_httpx_client(app: FastAPI):
     # The host is the tenant, as with das, so the mock app can tell tenants apart.
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url=f"http://{self.server}",
@@ -683,7 +710,7 @@ def _events_mock_httpx_client(app: FastAPI):
 
 def _capturing_mock_httpx_client(app: FastAPI, captured: dict):
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -735,7 +762,7 @@ def test_client_get_events_raw_multi_type(app: FastAPI) -> None:
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1199,7 +1226,7 @@ def test_client_get_subjectgroup_observations_forwards_exclusion_flags(
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1249,7 +1276,7 @@ def test_client_get_patrol_observations_with_patrol_filter_forwards_exclusion_fl
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1306,7 +1333,7 @@ def test_client_get_patrol_observations_with_patrol_filter_forwards_patrols_over
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1353,7 +1380,7 @@ def test_client_get_patrol_observations_with_patrol_filter_default_patrols_overl
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1401,7 +1428,7 @@ def test_client_get_patrols_minimal_forwards_patrols_overlap_daterange(
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1447,7 +1474,7 @@ def test_client_get_patrols_minimal_default_patrols_overlap_daterange_is_true(
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1495,7 +1522,7 @@ def _capture_request(app: FastAPI, captured: dict):
     """Patch the client's httpx factory and record what goes on the wire."""
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app),
             base_url="http://test",
@@ -1925,7 +1952,7 @@ def test_patrol_types_threads_the_query_engine(app: FastAPI) -> None:
     captured: dict = {}
 
     @asynccontextmanager
-    async def _mock_httpx_client(self):
+    async def _mock_httpx_client(self, path):
         async with AsyncClient(
             transport=ASGITransport(app), base_url="http://test"
         ) as client:
@@ -2058,6 +2085,7 @@ async def test_stream_error_includes_api_detail() -> None:
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     exc = exc_info.value
     assert exc.response.status_code == 422
@@ -2086,6 +2114,7 @@ async def test_stream_error_with_list_detail_is_truncated() -> None:
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     summary = str(exc_info.value).splitlines()[0]
     assert exc_info.value.response.status_code == 422
@@ -2106,6 +2135,7 @@ async def test_stream_error_with_non_json_body_uses_body_text() -> None:
                 client=client,
                 route="/event_types/search",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 500
     assert str(exc_info.value).splitlines()[0].endswith(": Internal Server Error")
@@ -2122,6 +2152,7 @@ async def test_stream_error_with_empty_body_keeps_the_plain_message() -> None:
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 502
     assert exc_info.value.__cause__ is None
@@ -2184,6 +2215,7 @@ async def test_stream_redirect_raises_http_status_error() -> None:
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 307
     assert str(exc_info.value).startswith("Redirect response '307 Temporary Redirect'")
@@ -2214,6 +2246,7 @@ async def test_stream_error_body_read_failure_keeps_http_status_error(error) -> 
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 401
     assert exc_info.value.__cause__ is None
@@ -2245,6 +2278,7 @@ async def test_stream_error_body_decoding_failure_keeps_http_status_error() -> N
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 502
     assert exc_info.value.__cause__ is None
@@ -2268,6 +2302,7 @@ async def test_stream_error_with_multiline_body_keeps_a_single_line_summary() ->
                 client=client,
                 route="/observations/search/stream/arrow",
                 query=_observations_query(),
+                path=_TEST_PATH,
             )
     assert exc_info.value.response.status_code == 502
     summary = str(exc_info.value).splitlines()[0]
@@ -2356,7 +2391,10 @@ async def test_observations_routes_honour_include_subject_promoted_fields(
         base_url="http://test",
     ) as client:
         table = await _search_table(
-            client=client, route="/observations/search/stream/arrow", query=query
+            client=client,
+            route="/observations/search/stream/arrow",
+            query=query,
+            path=_TEST_PATH,
         )
 
     assert table.schema.equals(OBSERVATIONS_SCHEMA__ECOSCOPE_SLIM_V1)
@@ -2415,3 +2453,77 @@ def test_client_patrol_observations_promoted_fields_on_by_default(
         _PATROL_PROMOTED_CALLS[method](_client())
 
     assert captured["body"]["include_subject_promoted_fields"] is True
+
+
+@pytest.mark.parametrize("datasets_api", [True, False])
+def test_read_path_reaches_the_app_with_its_headers_and_body(
+    app: FastAPI, nrecords: int, datasets_api: bool
+) -> None:
+    """Flag on/off end to end: what the app receives, not just what is built."""
+    received: dict = {}
+
+    async def _spy(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        received["path"] = scope["path"]
+        received["headers"] = {k.decode(): v.decode() for k, v in scope["headers"]}
+        chunks: list[bytes] = []
+
+        async def _receive():
+            message = await receive()
+            if message["type"] == "http.request":
+                chunks.append(message.get("body", b""))
+            return message
+
+        # das forwards to the warehouse routes without its own prefix.
+        forwarded = scope["path"].removeprefix("/api/datasets/v1.0")
+        await app(
+            {**scope, "path": forwarded, "raw_path": forwarded.encode()}, _receive, send
+        )
+        received["body"] = json.loads(b"".join(chunks))
+
+    @asynccontextmanager
+    async def _spy_httpx_client(self, path):
+        async with AsyncClient(
+            transport=ASGITransport(_spy), base_url=path.base_url
+        ) as client:
+            yield client
+
+    async def _status_data(self):
+        return {
+            "preview_features": {"datasets_api": datasets_api},
+            "dwh_settings": {"api_url": "https://dwh.example.run.app"},
+        }
+
+    with (
+        patch.object(ERWarehouseClient, "_resolve_read_path", _REAL_RESOLVE_READ_PATH),
+        patch.object(ERWarehouseClient, "_fetch_status_data", _status_data),
+        patch.object(
+            ERWarehouseClient,
+            "_get_id_token",
+            lambda self, audience: SecretStr(f"id-token-for-{audience}"),
+        ),
+        patch.object(ERWarehouseClient, "_httpx_client", _spy_httpx_client),
+    ):
+        table = ERWarehouseClient(
+            server="some-site.pamdas.org", token="abc"
+        ).get_subjectgroup_observations(
+            subject_group_name="Ecoscope",
+            since="2015-01-01T12:00:00",
+            until="2015-03-01T12:00:00",
+        )
+
+    assert len(table) == nrecords
+    headers, body = received["headers"], received["body"]
+    assert body["subject_group_name"] == "Ecoscope"
+    assert "grants" not in body
+    if datasets_api:
+        assert received["path"] == "/api/datasets/v1.0/observations/search/stream/arrow"
+        assert headers["authorization"] == "Bearer abc"
+        assert "x-earthranger-api-token" not in headers
+        assert "tenant_domain" not in body
+    else:
+        assert received["path"] == "/observations/search/stream/arrow"
+        assert headers["authorization"] == "Bearer id-token-for-dwh.example.run.app"
+        assert headers["x-earthranger-api-token"] == "abc"
+        assert body["tenant_domain"] == "some-site.pamdas.org"
