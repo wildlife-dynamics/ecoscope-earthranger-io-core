@@ -16,6 +16,7 @@ SUBTYPE_FIELDS = [
     ("ordernum", pa.float64()),
     ("is_active", pa.bool_()),
     ("has_subjects_assigned", pa.bool_()),
+    ("movement_type", pa.string()),
 ]
 
 TYPE_FIELDS = [
@@ -73,7 +74,19 @@ def test_subject_types_with_subtypes_round_trip_through_ipc():
                     "ordernum": None,
                     "is_active": True,
                     "has_subjects_assigned": False,
-                }
+                    "movement_type": "mobile",
+                },
+                {
+                    "id": "s2",
+                    "value": "camera_trap",
+                    "display": "Camera trap",
+                    "subject_type": "wildlife",
+                    "subject_type_display": "Wildlife",
+                    "ordernum": 2.0,
+                    "is_active": True,
+                    "has_subjects_assigned": True,
+                    "movement_type": None,
+                },
             ],
         },
         {

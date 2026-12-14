@@ -409,6 +409,8 @@ PATROL_TYPES_SCHEMA_V1 = pa.schema(
 
 # Sub-type listing row. ``subject_type`` is the parent type's value, as das
 # returns it; ``subject_type_display`` saves a second listing call to resolve it.
+# ``movement_type`` is ``mobile`` or ``stationary``; the warehouse derives it
+# from the parent type when das has not set it yet.
 SUBJECT_SUBTYPE_STRUCT_V1 = pa.struct(
     [  # type: ignore[arg-type]
         ("id", pa.string()),
@@ -419,6 +421,7 @@ SUBJECT_SUBTYPE_STRUCT_V1 = pa.struct(
         ("ordernum", pa.float64()),
         ("is_active", pa.bool_()),
         ("has_subjects_assigned", pa.bool_()),
+        ("movement_type", pa.string()),
     ]
 )
 
