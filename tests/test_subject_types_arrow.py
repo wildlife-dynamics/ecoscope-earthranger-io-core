@@ -17,6 +17,7 @@ SUBTYPE_FIELDS = [
     ("is_active", pa.bool_()),
     ("has_subjects_assigned", pa.bool_()),
     ("movement_type", pa.string()),
+    ("auto_update", pa.bool_()),
 ]
 
 TYPE_FIELDS = [
@@ -75,6 +76,7 @@ def test_subject_types_with_subtypes_round_trip_through_ipc():
                     "is_active": True,
                     "has_subjects_assigned": False,
                     "movement_type": "mobile",
+                    "auto_update": True,
                 },
                 {
                     "id": "s2",
@@ -86,6 +88,7 @@ def test_subject_types_with_subtypes_round_trip_through_ipc():
                     "is_active": True,
                     "has_subjects_assigned": True,
                     "movement_type": None,
+                    "auto_update": False,
                 },
             ],
         },
