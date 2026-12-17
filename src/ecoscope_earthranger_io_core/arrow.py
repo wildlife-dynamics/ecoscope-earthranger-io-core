@@ -412,7 +412,8 @@ PATROL_TYPES_SCHEMA_V1 = pa.schema(
 # ``movement_type`` is ``mobile`` or ``stationary``; the warehouse derives it
 # from the parent type when das has not set it yet. ``auto_update`` is das's
 # setting for generating the sub-type schema from observations; the warehouse
-# returns false until backfilled.
+# returns false until backfilled. ``icon_id`` is das's icon id (e.g. ``rhino``);
+# the warehouse returns ``pin``, das's default, until backfilled.
 SUBJECT_SUBTYPE_STRUCT_V1 = pa.struct(
     [  # type: ignore[arg-type]
         ("id", pa.string()),
@@ -425,6 +426,7 @@ SUBJECT_SUBTYPE_STRUCT_V1 = pa.struct(
         ("has_subjects_assigned", pa.bool_()),
         ("movement_type", pa.string()),
         ("auto_update", pa.bool_()),
+        ("icon_id", pa.string()),
     ]
 )
 
